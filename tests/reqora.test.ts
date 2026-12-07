@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import Stripe from 'stripe';
 import {
   AnalyzeRequestSchema,
   FrontendAnalysisResultSchema,
   GeminiAnalysisResponseSchema,
   MAX_CLIENT_REQUEST_LENGTH,
+  SignUpSchema,
 } from '../src/lib/schemas.ts';
 import {
   AnalysisServiceError,
@@ -17,6 +19,8 @@ import {
   parseAndValidateModelOutput,
   validateEvidenceStrict,
 } from '../src/lib/analyzeService.ts';
+import { ReqoraDatabase } from '../src/lib/db.ts';
+import { hashPassword, verifyPassword } from '../src/lib/auth.ts';
 import {
   analyzeClientRequestMock,
   BAKERY_EXAMPLE_REQUEST,
@@ -27,13 +31,24 @@ import {
   formatCompleteBriefForCopy,
 } from '../src/utils/briefFormatter.ts';
 import { triggerBrowserPrint } from '../src/utils/clipboard.ts';
-import { createApiApp, getConfiguredApiKey } from '../server.ts';
+import { createApiApp, getConfiguredApiKey, type ApiAppOptions } from '../server.ts';
 
 async function withTestServer(
-  options: Parameters<typeof createApiApp>[0],
-  run: (baseUrl: string) => Promise<void>
+  options: ApiAppOptions,
+  run: (baseUrl: string, db: ReqoraDatabase) => Promise<void>
 ) {
-  const app = createApiApp(options);
+  const db = options.db ?? new ReqoraDatabase(':memory:');
+  const app = createApiApp({
+    freeMonthlyLimit: 10,
+    getStripeConfig: () => ({
+      secretKey: null,
+      webhookSecret: null,
+      proPriceId: null,
+      appUrl: 'http://127.0.0.1:3000',
+    }),
+    ...options,
+    db,
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -41,12 +56,38 @@ async function withTestServer(
   const addr = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   try {
-    await run(baseUrl);
+    await run(baseUrl, db);
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
+    if (!options.db) {
+      db.close();
+    }
   }
+}
+
+async function signUpTestUser(
+  baseUrl: string,
+  email: string = 'builder@example.com',
+  name: string = 'Test Builder',
+  password: string = 'SecurePass123!'
+) {
+  const res = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, name, password }),
+  });
+  assert.equal(res.status, 201);
+  const body = (await res.json()) as {
+    user: { id: string; email: string; plan: string };
+    token: string;
+    usage: { used: number; limit: number | null; remaining: number | null };
+  };
+  return {
+    ...body,
+    cookieHeader: res.headers.get('set-cookie') ?? '',
+  };
 }
 
 describe('Request & Response Zod Schemas', () => {
@@ -65,6 +106,15 @@ describe('Request & Response Zod Schemas', () => {
     assert.equal(
       AnalyzeRequestSchema.safeParse({
         requestText: 'a'.repeat(MAX_CLIENT_REQUEST_LENGTH + 1),
+      }).success,
+      false
+    );
+
+    assert.equal(
+      SignUpSchema.safeParse({
+        name: 'Alex',
+        email: 'ALEX@Example.com',
+        password: 'short',
       }).success,
       false
     );
@@ -102,7 +152,7 @@ describe('Strict Verbatim Evidence Rules', () => {
 
   it('rejects paraphrased/non-verbatim evidence on confirmed requirements', () => {
     const badData = structuredClone(BAKERY_MOCK_ANALYSIS);
-    badData.requirements[0].evidence = 'Build a sleek website for my bakery'; // altered word
+    badData.requirements[0].evidence = 'Build a sleek website for my bakery';
     const issues = validateEvidenceStrict(badData, BAKERY_EXAMPLE_REQUEST);
     assert.equal(issues.length > 0, true);
   });
@@ -165,7 +215,7 @@ describe('Demo Mode Fallback Compliance', () => {
   });
 });
 
-describe('Express API Key & Endpoint Behavior', () => {
+describe('Express API Key & Protected Endpoint Behavior', () => {
   it('ignores blank or placeholder GEMINI_API_KEY values', () => {
     assert.equal(getConfiguredApiKey({}), null);
     assert.equal(getConfiguredApiKey({ GEMINI_API_KEY: '   ' }), null);
@@ -174,12 +224,19 @@ describe('Express API Key & Endpoint Behavior', () => {
     assert.equal(getConfiguredApiKey({ GEMINI_API_KEY: 'test-key-value' }), 'test-key-value');
   });
 
-  it('reports geminiConfigured accurately on GET /api/health without leaking secrets', async () => {
+  it('reports geminiConfigured and stripeConfigured on GET /api/health without leaking secrets', async () => {
     await withTestServer({ getApiKey: () => null }, async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/health`);
       assert.equal(res.status, 200);
-      const body = (await res.json()) as { status: string; geminiConfigured: boolean };
-      assert.deepEqual(body, { status: 'ok', geminiConfigured: false });
+      const body = (await res.json()) as {
+        status: string;
+        geminiConfigured: boolean;
+        stripeConfigured: boolean;
+        freeMonthlyLimit: number;
+      };
+      assert.equal(body.status, 'ok');
+      assert.equal(body.geminiConfigured, false);
+      assert.equal(body.stripeConfigured, false);
     });
 
     await withTestServer({ getApiKey: () => 'fake-test-secret-do-not-leak' }, async (baseUrl) => {
@@ -187,11 +244,12 @@ describe('Express API Key & Endpoint Behavior', () => {
       assert.equal(res.status, 200);
       const text = await res.text();
       assert.equal(text.includes('fake-test-secret-do-not-leak'), false);
-      assert.deepEqual(JSON.parse(text), { status: 'ok', geminiConfigured: true });
+      const parsed = JSON.parse(text) as { geminiConfigured: boolean };
+      assert.equal(parsed.geminiConfigured, true);
     });
   });
 
-  it('returns 503 MISSING_API_KEY with demoAvailable=true when key is missing and never invokes analyzer', async () => {
+  it('returns 503 MISSING_API_KEY with demoAvailable=true when key is missing and never consumes quota', async () => {
     let called = false;
     await withTestServer(
       {
@@ -201,10 +259,14 @@ describe('Express API Key & Endpoint Behavior', () => {
           return BAKERY_MOCK_ANALYSIS;
         },
       },
-      async (baseUrl) => {
+      async (baseUrl, db) => {
+        const auth = await signUpTestUser(baseUrl);
         const res = await fetch(`${baseUrl}/api/analyze`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
           body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
         });
         assert.equal(res.status, 503);
@@ -212,15 +274,21 @@ describe('Express API Key & Endpoint Behavior', () => {
         assert.equal(body.code, 'MISSING_API_KEY');
         assert.equal(body.demoAvailable, true);
         assert.equal(called, false);
+        assert.equal(db.getMonthlyUsageCount(auth.user.id), 0);
       }
     );
   });
 
   it('returns 400 on malformed JSON or empty input and 404 JSON on unknown /api routes', async () => {
     await withTestServer({ getApiKey: () => 'test-key' }, async (baseUrl) => {
+      const auth = await signUpTestUser(baseUrl);
+
       const badJsonRes = await fetch(`${baseUrl}/api/analyze`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${auth.token}`,
+        },
         body: '{invalid-json',
       });
       assert.equal(badJsonRes.status, 400);
@@ -229,7 +297,10 @@ describe('Express API Key & Endpoint Behavior', () => {
 
       const blankRes = await fetch(`${baseUrl}/api/analyze`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${auth.token}`,
+        },
         body: JSON.stringify({ requestText: '   ' }),
       });
       assert.equal(blankRes.status, 400);
@@ -243,7 +314,7 @@ describe('Express API Key & Endpoint Behavior', () => {
     });
   });
 
-  it('returns validated AnalysisResult on success and safe error codes when validation fails', async () => {
+  it('returns validated AnalysisResult and savedAnalysis on success and safe error codes on failure', async () => {
     await withTestServer(
       {
         getApiKey: () => 'fake-test-secret',
@@ -254,16 +325,26 @@ describe('Express API Key & Endpoint Behavior', () => {
         },
       },
       async (baseUrl) => {
+        const auth = await signUpTestUser(baseUrl);
         const res = await fetch(`${baseUrl}/api/analyze`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
           body: JSON.stringify({ requestText: `  ${BAKERY_EXAMPLE_REQUEST}  ` }),
         });
         assert.equal(res.status, 200);
         const bodyText = await res.text();
         assert.equal(bodyText.includes('fake-test-secret'), false);
-        const parsed = FrontendAnalysisResultSchema.safeParse(JSON.parse(bodyText));
-        assert.equal(parsed.success, true);
+        const payload = JSON.parse(bodyText) as {
+          analysis: unknown;
+          savedAnalysis: { id: string };
+          usage: { used: number };
+        };
+        assert.equal(FrontendAnalysisResultSchema.safeParse(payload.analysis).success, true);
+        assert.ok(payload.savedAnalysis.id);
+        assert.equal(payload.usage.used, 1);
       }
     );
 
@@ -279,15 +360,451 @@ describe('Express API Key & Endpoint Behavior', () => {
         },
       },
       async (baseUrl) => {
+        const auth = await signUpTestUser(baseUrl, 'second@example.com');
         const res = await fetch(`${baseUrl}/api/analyze`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
           body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
         });
         assert.equal(res.status, 502);
         const body = (await res.json()) as { code: string; demoAvailable: boolean };
         assert.equal(body.code, 'EVIDENCE_VALIDATION_FAILED');
         assert.equal(body.demoAvailable, true);
+      }
+    );
+  });
+});
+
+describe('SaaS Authentication, Authorization & Per-User Isolation', () => {
+  it('hashes passwords with per-user salts using scrypt and verifies securely', () => {
+    const h1 = hashPassword('MyTestPass123!');
+    const h2 = hashPassword('MyTestPass123!');
+    assert.notEqual(h1, h2);
+    assert.equal(h1.includes('MyTestPass123!'), false);
+    assert.equal(verifyPassword('MyTestPass123!', h1), true);
+    assert.equal(verifyPassword('WrongPass123!', h1), false);
+  });
+
+  it('rejects unauthenticated access to protected routes and handles signup/signin/signout lifecycle', async () => {
+    await withTestServer({ getApiKey: () => 'test-key' }, async (baseUrl) => {
+      const protectedCalls = [
+        fetch(`${baseUrl}/api/auth/me`),
+        fetch(`${baseUrl}/api/analyses`),
+        fetch(`${baseUrl}/api/analyze`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
+        }),
+        fetch(`${baseUrl}/api/billing/checkout`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'pro' }),
+        }),
+        fetch(`${baseUrl}/api/billing/portal`, { method: 'POST' }),
+      ];
+
+      const responses = await Promise.all(protectedCalls);
+      for (const res of responses) {
+        assert.equal(res.status, 401);
+      }
+
+      const signedUp = await signUpTestUser(baseUrl, 'alice@example.com', 'Alice');
+      assert.equal(signedUp.user.email, 'alice@example.com');
+      assert.equal(signedUp.user.plan, 'free');
+
+      // Duplicate signup rejected with 409
+      const dupRes = await fetch(`${baseUrl}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Alice Two',
+          email: 'ALICE@example.com',
+          password: 'AnotherPassword1!',
+        }),
+      });
+      assert.equal(dupRes.status, 409);
+
+      // Wrong password rejected with 401
+      const badLogin = await fetch(`${baseUrl}/api/auth/signin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@example.com', password: 'wrong' }),
+      });
+      assert.equal(badLogin.status, 401);
+
+      // Valid sign-in succeeds and never returns passwordHash
+      const goodLogin = await fetch(`${baseUrl}/api/auth/signin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@example.com', password: 'SecurePass123!' }),
+      });
+      assert.equal(goodLogin.status, 200);
+      const loginText = await goodLogin.text();
+      assert.equal(loginText.includes('passwordHash'), false);
+      const loginBody = JSON.parse(loginText) as { token: string };
+
+      // Cookie-authenticated mutation without CSRF header or matching Origin is blocked
+      const rawCookie = signedUp.cookieHeader.split(';')[0];
+      const csrfFail = await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: rawCookie,
+        },
+        body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
+      });
+      assert.equal(csrfFail.status, 403);
+
+      // Sign out invalidates token on server
+      const signOutRes = await fetch(`${baseUrl}/api/auth/signout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${loginBody.token}` },
+      });
+      assert.equal(signOutRes.status, 200);
+
+      const afterSignOut = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${loginBody.token}` },
+      });
+      assert.equal(afterSignOut.status, 401);
+    });
+  });
+
+  it('enforces strict per-user isolation on saved analyses (list, get, patch, delete)', async () => {
+    await withTestServer(
+      {
+        getApiKey: () => 'fake-test-secret',
+        analyzeFn: async () => BAKERY_MOCK_ANALYSIS,
+      },
+      async (baseUrl) => {
+        const userA = await signUpTestUser(baseUrl, 'owner@example.com', 'Owner A');
+        const userB = await signUpTestUser(baseUrl, 'other@example.com', 'User B');
+
+        // User A creates an analysis
+        const createRes = await fetch(`${baseUrl}/api/analyze`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${userA.token}`,
+          },
+          body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
+        });
+        assert.equal(createRes.status, 200);
+        const created = (await createRes.json()) as { savedAnalysis: { id: string } };
+        const analysisId = created.savedAnalysis.id;
+
+        // User B list is empty
+        const listB = await fetch(`${baseUrl}/api/analyses`, {
+          headers: { Authorization: `Bearer ${userB.token}` },
+        });
+        assert.equal(listB.status, 200);
+        const listBJson = (await listB.json()) as { analyses: unknown[] };
+        assert.equal(listBJson.analyses.length, 0);
+
+        // User B cannot GET, PATCH, or DELETE User A's analysis
+        const getB = await fetch(`${baseUrl}/api/analyses/${analysisId}`, {
+          headers: { Authorization: `Bearer ${userB.token}` },
+        });
+        assert.equal(getB.status, 404);
+
+        const patchB = await fetch(`${baseUrl}/api/analyses/${analysisId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${userB.token}`,
+          },
+          body: JSON.stringify({
+            brief: { ...BAKERY_MOCK_ANALYSIS.brief, objective: 'Tampered objective' },
+            checklist: BAKERY_MOCK_ANALYSIS.checklist,
+          }),
+        });
+        assert.equal(patchB.status, 404);
+
+        const deleteB = await fetch(`${baseUrl}/api/analyses/${analysisId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${userB.token}` },
+        });
+        assert.equal(deleteB.status, 404);
+
+        // User A CAN update and delete their own analysis
+        const patchA = await fetch(`${baseUrl}/api/analyses/${analysisId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${userA.token}`,
+          },
+          body: JSON.stringify({
+            brief: { ...BAKERY_MOCK_ANALYSIS.brief, objective: 'Updated owner objective' },
+            checklist: BAKERY_MOCK_ANALYSIS.checklist,
+          }),
+        });
+        assert.equal(patchA.status, 200);
+        const patchedA = (await patchA.json()) as {
+          savedAnalysis: { editedBrief: { objective: string } };
+        };
+        assert.equal(patchedA.savedAnalysis.editedBrief.objective, 'Updated owner objective');
+
+        const deleteA = await fetch(`${baseUrl}/api/analyses/${analysisId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${userA.token}` },
+        });
+        assert.equal(deleteA.status, 200);
+      }
+    );
+  });
+});
+
+describe('Free Plan Usage Limits & Stripe Billing Webhooks', () => {
+  it('enforces server-side Free plan monthly usage limit and lifts limit for Pro users', async () => {
+    let analyzeCalls = 0;
+    await withTestServer(
+      {
+        freeMonthlyLimit: 2,
+        getApiKey: () => 'fake-test-secret',
+        analyzeFn: async () => {
+          analyzeCalls += 1;
+          return BAKERY_MOCK_ANALYSIS;
+        },
+      },
+      async (baseUrl, db) => {
+        const user = await signUpTestUser(baseUrl, 'quota@example.com');
+
+        // 1st and 2nd succeed
+        for (let i = 1; i <= 2; i += 1) {
+          const res = await fetch(`${baseUrl}/api/analyze`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${user.token}`,
+            },
+            body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
+          });
+          assert.equal(res.status, 200);
+        }
+        assert.equal(analyzeCalls, 2);
+
+        // 3rd blocked before calling Gemini
+        const blocked = await fetch(`${baseUrl}/api/analyze`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${user.token}`,
+          },
+          body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
+        });
+        assert.equal(blocked.status, 403);
+        const blockedJson = (await blocked.json()) as {
+          code: string;
+          upgradeRequired: boolean;
+          demoAvailable: boolean;
+        };
+        assert.equal(blockedJson.code, 'PLAN_LIMIT_REACHED');
+        assert.equal(blockedJson.upgradeRequired, true);
+        assert.equal(blockedJson.demoAvailable, true);
+        assert.equal(analyzeCalls, 2);
+
+        // Upgrade user to active Pro subscription -> 3rd succeeds
+        db.updateUserSubscription({
+          userId: user.user.id,
+          plan: 'pro',
+          subscriptionStatus: 'active',
+          currentPeriodEnd: null,
+        });
+
+        const proRes = await fetch(`${baseUrl}/api/analyze`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${user.token}`,
+          },
+          body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
+        });
+        assert.equal(proRes.status, 200);
+        const proBody = (await proRes.json()) as { usage: { isUnlimited: boolean } };
+        assert.equal(proBody.usage.isUnlimited, true);
+        assert.equal(analyzeCalls, 3);
+      }
+    );
+  });
+
+  it('refuses to fake Stripe Checkout when credentials are missing and returns real checkout URL when configured', async () => {
+    await withTestServer(
+      {
+        getStripeConfig: () => ({
+          secretKey: null,
+          webhookSecret: null,
+          proPriceId: null,
+          appUrl: 'http://127.0.0.1:3000',
+        }),
+      },
+      async (baseUrl) => {
+        const user = await signUpTestUser(baseUrl, 'billing@example.com');
+        const res = await fetch(`${baseUrl}/api/billing/checkout`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${user.token}`,
+          },
+          body: JSON.stringify({ plan: 'pro' }),
+        });
+        assert.equal(res.status, 503);
+        const body = (await res.json()) as { code: string };
+        assert.equal(body.code, 'STRIPE_NOT_CONFIGURED');
+      }
+    );
+
+    await withTestServer(
+      {
+        getStripeConfig: () => ({
+          secretKey: 'sk_test_placeholder',
+          webhookSecret: 'whsec_test_placeholder',
+          proPriceId: 'price_test_pro',
+          appUrl: 'http://127.0.0.1:3000',
+        }),
+        createStripeAdapter: () => ({
+          createCustomer: async () => ({ id: 'cus_test_123' }),
+          createCheckoutSession: async () => ({
+            url: 'https://checkout.stripe.com/c/pay/cs_test_123',
+          }),
+          createPortalSession: async () => ({
+            url: 'https://billing.stripe.com/p/session/bps_test_123',
+          }),
+        }),
+      },
+      async (baseUrl) => {
+        const user = await signUpTestUser(baseUrl, 'procheckout@example.com');
+        const checkoutRes = await fetch(`${baseUrl}/api/billing/checkout`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${user.token}`,
+          },
+          body: JSON.stringify({ plan: 'pro' }),
+        });
+        assert.equal(checkoutRes.status, 200);
+        const checkoutBody = (await checkoutRes.json()) as { url: string };
+        assert.equal(checkoutBody.url, 'https://checkout.stripe.com/c/pay/cs_test_123');
+      }
+    );
+  });
+
+  it('verifies Stripe webhook HMAC signatures, prevents replay, and updates user subscription state safely', async () => {
+    const testWebhookSecret = 'whsec_test_reqora_webhook_secret_only';
+    const stripeHelper = new Stripe('sk_test_reqora_helper');
+
+    await withTestServer(
+      {
+        getStripeConfig: () => ({
+          secretKey: 'sk_test_reqora_helper',
+          webhookSecret: testWebhookSecret,
+          proPriceId: 'price_test_pro',
+          appUrl: 'http://127.0.0.1:3000',
+        }),
+      },
+      async (baseUrl, db) => {
+        const user = await signUpTestUser(baseUrl, 'webhook@example.com');
+
+        // Missing signature -> 400
+        const missingSig = await fetch(`${baseUrl}/api/billing/webhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'evt_missing', type: 'checkout.session.completed' }),
+        });
+        assert.equal(missingSig.status, 400);
+
+        // Invalid signature -> 400
+        const badSig = await fetch(`${baseUrl}/api/billing/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'stripe-signature': 't=123,v1=invalid_hmac',
+          },
+          body: JSON.stringify({ id: 'evt_bad', type: 'checkout.session.completed' }),
+        });
+        assert.equal(badSig.status, 400);
+
+        // Valid signed checkout.session.completed upgrades user to Pro
+        const checkoutPayload = JSON.stringify({
+          id: 'evt_checkout_1',
+          object: 'event',
+          type: 'checkout.session.completed',
+          data: {
+            object: {
+              id: 'cs_test_1',
+              object: 'checkout.session',
+              mode: 'subscription',
+              payment_status: 'paid',
+              client_reference_id: user.user.id,
+              customer: 'cus_test_webhook_1',
+              subscription: 'sub_test_webhook_1',
+              metadata: { userId: user.user.id },
+            },
+          },
+        });
+
+        const checkoutSig = stripeHelper.webhooks.generateTestHeaderString({
+          payload: checkoutPayload,
+          secret: testWebhookSecret,
+        });
+
+        const validRes = await fetch(`${baseUrl}/api/billing/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'stripe-signature': checkoutSig,
+          },
+          body: checkoutPayload,
+        });
+        assert.equal(validRes.status, 200);
+        assert.equal(db.getUserById(user.user.id)?.plan, 'pro');
+        assert.equal(db.getUserById(user.user.id)?.subscriptionStatus, 'active');
+
+        // Duplicate event ID is handled idempotently
+        const duplicateRes = await fetch(`${baseUrl}/api/billing/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'stripe-signature': checkoutSig,
+          },
+          body: checkoutPayload,
+        });
+        assert.equal(duplicateRes.status, 200);
+        const dupBody = (await duplicateRes.json()) as { duplicate?: boolean };
+        assert.equal(dupBody.duplicate, true);
+
+        // Valid signed customer.subscription.deleted downgrades back to Free
+        const canceledPayload = JSON.stringify({
+          id: 'evt_sub_deleted_1',
+          object: 'event',
+          type: 'customer.subscription.deleted',
+          data: {
+            object: {
+              id: 'sub_test_webhook_1',
+              object: 'subscription',
+              customer: 'cus_test_webhook_1',
+              status: 'canceled',
+              metadata: { userId: user.user.id },
+            },
+          },
+        });
+        const cancelSig = stripeHelper.webhooks.generateTestHeaderString({
+          payload: canceledPayload,
+          secret: testWebhookSecret,
+        });
+
+        const cancelRes = await fetch(`${baseUrl}/api/billing/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'stripe-signature': cancelSig,
+          },
+          body: canceledPayload,
+        });
+        assert.equal(cancelRes.status, 200);
+        assert.equal(db.getUserById(user.user.id)?.plan, 'free');
+        assert.equal(db.getUserById(user.user.id)?.subscriptionStatus, 'canceled');
       }
     );
   });
@@ -346,7 +863,7 @@ describe('Gemini Quota / Rate-Limit & Upstream Error Handling', () => {
     assert.equal(callCount, 1);
   });
 
-  it('returns HTTP 429 with safe user-facing message from POST /api/analyze on quota errors', async () => {
+  it('returns HTTP 429 with safe user-facing message from POST /api/analyze on quota errors and does not consume quota', async () => {
     let callCount = 0;
 
     await withTestServer(
@@ -363,10 +880,14 @@ describe('Gemini Quota / Rate-Limit & Upstream Error Handling', () => {
             },
           }),
       },
-      async (baseUrl) => {
+      async (baseUrl, db) => {
+        const auth = await signUpTestUser(baseUrl, 'quotaratelimit@example.com');
         const res = await fetch(`${baseUrl}/api/analyze`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${auth.token}`,
+          },
           body: JSON.stringify({ requestText: BAKERY_EXAMPLE_REQUEST }),
         });
 
@@ -385,6 +906,7 @@ describe('Gemini Quota / Rate-Limit & Upstream Error Handling', () => {
         );
         assert.equal(body.demoAvailable, true);
         assert.equal(callCount, 1);
+        assert.equal(db.getMonthlyUsageCount(auth.user.id), 0);
       }
     );
   });
@@ -408,7 +930,7 @@ describe('Gemini Quota / Rate-Limit & Upstream Error Handling', () => {
       }
     );
 
-    assert.equal(callCount, 2); // initial attempt + 1 repair retry
+    assert.equal(callCount, 2);
   });
 
   it('handles API key rejection (403) separately from quota errors', async () => {
@@ -501,4 +1023,3 @@ describe('Copy, Print & PDF Export Actions', () => {
     assert.ok(printableSource.includes('print-avoid-break'));
   });
 });
-

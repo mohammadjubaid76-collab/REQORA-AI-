@@ -73,18 +73,18 @@ export const GeminiAnalysisResponseSchema = z.object({
   readiness: GeminiReadinessSchema,
 });
 
+export const FrontendChecklistItemSchema = GeminiChecklistItemSchema.extend({
+  id: z.string().min(1),
+  completed: z.boolean(),
+});
+
 export const FrontendAnalysisResultSchema = z.object({
   projectTitle: z.string().min(1),
   projectSummary: z.string().min(1),
   readiness: GeminiReadinessSchema,
   requirements: z.array(GeminiRequirementSchema).min(1),
   brief: GeminiBriefSchema,
-  checklist: z.array(
-    GeminiChecklistItemSchema.extend({
-      id: z.string().min(1),
-      completed: z.boolean(),
-    })
-  ),
+  checklist: z.array(FrontendChecklistItemSchema),
   questions: z.array(
     GeminiQuestionSchema.extend({
       id: z.string().min(1),
@@ -92,4 +92,45 @@ export const FrontendAnalysisResultSchema = z.object({
   ),
 });
 
+export const SignUpSchema = z.object({
+  name: z
+    .string({ error: 'Name is required.' })
+    .trim()
+    .min(2, 'Name must be at least 2 characters.')
+    .max(80, 'Name cannot exceed 80 characters.'),
+  email: z
+    .string({ error: 'Email is required.' })
+    .trim()
+    .toLowerCase()
+    .email('Please enter a valid email address.')
+    .max(254, 'Email is too long.'),
+  password: z
+    .string({ error: 'Password is required.' })
+    .min(8, 'Password must be at least 8 characters.')
+    .max(128, 'Password cannot exceed 128 characters.'),
+});
+
+export const SignInSchema = z.object({
+  email: z
+    .string({ error: 'Email is required.' })
+    .trim()
+    .toLowerCase()
+    .email('Please enter a valid email address.')
+    .max(254, 'Email is too long.'),
+  password: z
+    .string({ error: 'Password is required.' })
+    .min(1, 'Password is required.')
+    .max(128, 'Password is too long.'),
+});
+
+export const UpdateAnalysisSchema = z.object({
+  brief: GeminiBriefSchema,
+  checklist: z.array(FrontendChecklistItemSchema),
+});
+
+export const CreateCheckoutSchema = z.object({
+  plan: z.literal('pro'),
+});
+
 export type GeminiAnalysisResponse = z.infer<typeof GeminiAnalysisResponseSchema>;
+

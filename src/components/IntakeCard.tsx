@@ -7,11 +7,13 @@ interface IntakeCardProps {
   validationError: string | null;
   apiError: string | null;
   demoAvailable: boolean;
+  planLimitReached?: boolean;
   geminiConfigured: boolean | null;
   onChangeRequest: (val: string) => void;
   onLoadExample: () => void;
   onAnalyze: () => void;
   onRunDemoMode: () => void;
+  onUpgradePlan?: () => void;
   onClear: () => void;
 }
 
@@ -21,11 +23,13 @@ export function IntakeCard({
   validationError,
   apiError,
   demoAvailable,
+  planLimitReached = false,
   geminiConfigured,
   onChangeRequest,
   onLoadExample,
   onAnalyze,
   onRunDemoMode,
+  onUpgradePlan,
   onClear,
 }: IntakeCardProps) {
   const charCount = clientRequest.length;
@@ -137,15 +141,26 @@ export function IntakeCard({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={onAnalyze}
-                  disabled={isAnalyzing || isOverLimit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#143D2B] hover:bg-[#0E2C1F] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  Retry
-                </button>
+                {planLimitReached && onUpgradePlan ? (
+                  <button
+                    type="button"
+                    onClick={onUpgradePlan}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#143D2B] hover:bg-[#0E2C1F] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Upgrade to Pro
+                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onAnalyze}
+                    disabled={isAnalyzing || isOverLimit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#143D2B] hover:bg-[#0E2C1F] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    Retry
+                  </button>
+                )}
 
                 {demoAvailable && (
                   <button

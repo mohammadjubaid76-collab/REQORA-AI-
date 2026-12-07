@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, Check, Copy, Download, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Download, Loader2, Plus, Save, Trash2 } from 'lucide-react';
 import { AnalysisResult, ChecklistItem, ProjectBrief } from '../types/reqora';
 import { formatBriefMarkdown, formatCompleteBriefForCopy } from '../utils/briefFormatter';
 import { copyTextToClipboard, downloadMarkdownFile } from '../utils/clipboard';
@@ -9,6 +9,11 @@ interface EditableBriefPanelProps {
   analysisSource: 'gemini' | 'demo';
   brief: ProjectBrief;
   checklist: ChecklistItem[];
+  isSavedAnalysis?: boolean;
+  isSavingEdits?: boolean;
+  hasUnsavedEdits?: boolean;
+  saveFeedback?: { ok: boolean; text: string } | null;
+  onSaveEdits?: () => void;
   onChangeBrief: (next: ProjectBrief) => void;
   onExportOrCopy?: () => void;
 }
@@ -57,6 +62,11 @@ export function EditableBriefPanel({
   analysisSource,
   brief,
   checklist,
+  isSavedAnalysis = false,
+  isSavingEdits = false,
+  hasUnsavedEdits = false,
+  saveFeedback = null,
+  onSaveEdits,
   onChangeBrief,
   onExportOrCopy,
 }: EditableBriefPanelProps) {
@@ -134,6 +144,17 @@ export function EditableBriefPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {saveFeedback && (
+            <span
+              role={saveFeedback.ok ? 'status' : 'alert'}
+              className={`text-xs font-medium ${
+                saveFeedback.ok ? 'text-[#15803D]' : 'text-[#B91C1C]'
+              }`}
+            >
+              {saveFeedback.text}
+            </span>
+          )}
+
           {copyFeedback && (
             <span
               role="status"
@@ -143,6 +164,27 @@ export function EditableBriefPanel({
             >
               {copyFeedback.text}
             </span>
+          )}
+
+          {isSavedAnalysis && onSaveEdits && (
+            <button
+              type="button"
+              onClick={onSaveEdits}
+              disabled={isSavingEdits || !hasUnsavedEdits}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#143D2B] bg-[#EEF5F2] hover:bg-[#DFECE6] border border-[#B7D5C9] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#143D2B]"
+            >
+              {isSavingEdits ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  Saving...
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                  {hasUnsavedEdits ? 'Save edits' : 'Saved'}
+                </>
+              )}
+            </button>
           )}
 
           <button
