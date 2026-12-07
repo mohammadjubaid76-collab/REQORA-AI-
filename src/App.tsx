@@ -2,9 +2,11 @@ import { useEffect, useState } from 'react';
 import { Check, Copy, Download, PlusCircle } from 'lucide-react';
 import { AnalysisSkeleton } from './components/AnalysisSkeleton';
 import { ChecklistPanel } from './components/ChecklistPanel';
+import { CopyExportPanel } from './components/CopyExportPanel';
 import { EditableBriefPanel } from './components/EditableBriefPanel';
 import { EmptyWorkspaceState } from './components/EmptyWorkspaceState';
 import { IntakeCard } from './components/IntakeCard';
+import { PrintableBriefDocument } from './components/PrintableBriefDocument';
 import { QuestionsPanel } from './components/QuestionsPanel';
 import { ReadinessSummary } from './components/ReadinessSummary';
 import { RequirementsPanel } from './components/RequirementsPanel';
@@ -19,7 +21,7 @@ import {
   MIN_CLIENT_REQUEST_LENGTH,
 } from './lib/schemas';
 import { AnalysisResult, ChecklistItem, ProjectBrief } from './types/reqora';
-import { formatBriefForCopy, formatBriefMarkdown } from './utils/briefFormatter';
+import { formatBriefMarkdown, formatCompleteBriefForCopy } from './utils/briefFormatter';
 import { copyTextToClipboard, downloadMarkdownFile } from './utils/clipboard';
 
 function mapErrorCodeToWorkflowStep(code: string | undefined, status: number): number {
@@ -251,7 +253,7 @@ export default function App() {
 
   const handleCopyBrief = async () => {
     if (!analysis || !editedBrief) return;
-    const text = formatBriefForCopy(analysis.projectTitle, editedBrief, checklist);
+    const text = formatCompleteBriefForCopy(analysis, editedBrief, checklist, analysisSource);
     const result = await copyTextToClipboard(text);
     setHeaderCopyFeedback({
       ok: result.success,
@@ -293,9 +295,9 @@ export default function App() {
         : 'idle';
 
   return (
-    <div className="min-h-screen bg-[#FAF7F0] text-[#17231D] flex flex-col">
+    <div className="min-h-screen bg-[#FAF7F0] text-[#17231D] flex flex-col print:bg-white">
       {/* Header */}
-      <header className="bg-[#143D2B] text-[#FAF7F0] border-b border-[#0E2C1F]">
+      <header className="bg-[#143D2B] text-[#FAF7F0] border-b border-[#0E2C1F] print:hidden">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           <div className="flex items-baseline gap-3 min-w-0">
             <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
@@ -320,7 +322,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 space-y-8">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 space-y-8 print:hidden">
         {/* Welcoming Heading & Workflow Explanation */}
         <section className="max-w-3xl space-y-2">
           <h1 className="text-2xl sm:text-3xl font-semibold text-[#143D2B] tracking-tight">
@@ -376,7 +378,18 @@ export default function App() {
         />
 
         {/* Empty State before Analysis */}
-        {!analysis && !isAnalyzing && <EmptyWorkspaceState />}
+        {!analysis && !isAnalyzing && (
+          <>
+            <EmptyWorkspaceState />
+            <CopyExportPanel
+              analysis={null}
+              analysisSource={analysisSource}
+              brief={null}
+              checklist={[]}
+              isAnalyzing={isAnalyzing}
+            />
+          </>
+        )}
 
         {/* Loading State */}
         {isAnalyzing && <AnalysisSkeleton />}
@@ -405,6 +418,15 @@ export default function App() {
             <QuestionsPanel
               analysis={analysis}
               onCopied={() => setHasExportedOrCopied(true)}
+            />
+
+            <CopyExportPanel
+              analysis={analysis}
+              analysisSource={analysisSource}
+              brief={editedBrief}
+              checklist={checklist}
+              isAnalyzing={isAnalyzing}
+              onExportOrCopy={() => setHasExportedOrCopied(true)}
             />
 
             {/* Footer Action Bar */}
@@ -467,6 +489,15 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {!isAnalyzing && analysis && editedBrief && (
+        <PrintableBriefDocument
+          analysis={analysis}
+          analysisSource={analysisSource}
+          brief={editedBrief}
+          checklist={checklist}
+        />
+      )}
     </div>
   );
 }

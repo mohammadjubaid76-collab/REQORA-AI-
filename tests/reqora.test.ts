@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import {
   AnalyzeRequestSchema,
@@ -20,6 +22,11 @@ import {
   BAKERY_EXAMPLE_REQUEST,
   BAKERY_MOCK_ANALYSIS,
 } from '../src/data/mockAnalysis.ts';
+import {
+  formatBriefMarkdown,
+  formatCompleteBriefForCopy,
+} from '../src/utils/briefFormatter.ts';
+import { triggerBrowserPrint } from '../src/utils/clipboard.ts';
 import { createApiApp, getConfiguredApiKey } from '../server.ts';
 
 async function withTestServer(
@@ -410,6 +417,88 @@ describe('Gemini Quota / Rate-Limit & Upstream Error Handling', () => {
     );
     assert.equal(err.statusCode, 403);
     assert.equal(err.code, 'API_KEY_INVALID');
+  });
+});
+
+describe('Copy, Print & PDF Export Actions', () => {
+  it('formats complete brief copy text with edited brief, requirements, evidence quotes, checklist, and questions', () => {
+    const editedBrief = {
+      ...BAKERY_MOCK_ANALYSIS.brief,
+      objective: 'Edited objective for bakery website launch.',
+    };
+    const toggledChecklist = BAKERY_MOCK_ANALYSIS.checklist.map((item, idx) =>
+      idx === 0 ? { ...item, completed: true } : item
+    );
+
+    const output = formatCompleteBriefForCopy(
+      BAKERY_MOCK_ANALYSIS,
+      editedBrief,
+      toggledChecklist,
+      'gemini'
+    );
+
+    assert.ok(output.includes(BAKERY_MOCK_ANALYSIS.projectTitle));
+    assert.ok(output.includes('Live Gemini Analysis'));
+    assert.ok(output.includes('Edited objective for bakery website launch.'));
+    assert.ok(output.includes('[CONFIRMED] REQ-1'));
+    assert.ok(output.includes('Evidence: "Build a modern website for my bakery"'));
+    assert.ok(output.includes('- [x] Website built for the bakery'));
+    assert.ok(output.includes('CLIENT CLARIFICATION QUESTIONS'));
+    assert.ok(output.includes(BAKERY_MOCK_ANALYSIS.questions[0].question));
+
+    const demoMarkdown = formatBriefMarkdown(
+      BAKERY_MOCK_ANALYSIS,
+      editedBrief,
+      toggledChecklist,
+      'demo'
+    );
+    assert.ok(demoMarkdown.includes('Demo Mode — Local Mock Data'));
+    assert.ok(demoMarkdown.includes('## Requirements & Evidence'));
+    assert.ok(demoMarkdown.includes('## Client Clarification Questions'));
+  });
+
+  it('invokes browser print for Print and PDF Export and handles missing or failing print support', () => {
+    let calledCount = 0;
+    const printResult = triggerBrowserPrint('print', () => {
+      calledCount += 1;
+    });
+    assert.equal(printResult.success, true);
+    assert.equal(calledCount, 1);
+
+    const pdfResult = triggerBrowserPrint('pdf', () => {
+      calledCount += 1;
+    });
+    assert.equal(pdfResult.success, true);
+    assert.equal(calledCount, 2);
+    assert.ok(pdfResult.message.includes('Save as PDF'));
+
+    const thrownResult = triggerBrowserPrint('pdf', () => {
+      throw new Error('Blocked');
+    });
+    assert.equal(thrownResult.success, false);
+    assert.ok(thrownResult.message.includes('Copy brief'));
+
+    const missingResult = triggerBrowserPrint('print');
+    assert.equal(missingResult.success, false);
+    assert.ok(missingResult.message.includes('unavailable'));
+  });
+
+  it('defines print CSS page-break rules and hides non-print chrome in App and PrintableBriefDocument', () => {
+    const css = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf-8');
+    assert.ok(css.includes('@media print'));
+    assert.ok(css.includes('@page'));
+    assert.ok(css.includes('break-inside: avoid'));
+
+    const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
+    assert.ok(appSource.includes('print:hidden'));
+    assert.ok(appSource.includes('<PrintableBriefDocument'));
+
+    const printableSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/PrintableBriefDocument.tsx'),
+      'utf-8'
+    );
+    assert.ok(printableSource.includes('hidden print:block'));
+    assert.ok(printableSource.includes('print-avoid-break'));
   });
 });
 

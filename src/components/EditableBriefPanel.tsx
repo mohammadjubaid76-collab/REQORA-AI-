@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AlertTriangle, Check, Copy, Download, Plus, Trash2 } from 'lucide-react';
 import { AnalysisResult, ChecklistItem, ProjectBrief } from '../types/reqora';
-import { formatBriefForCopy, formatBriefMarkdown } from '../utils/briefFormatter';
+import { formatBriefMarkdown, formatCompleteBriefForCopy } from '../utils/briefFormatter';
 import { copyTextToClipboard, downloadMarkdownFile } from '../utils/clipboard';
 
 interface EditableBriefPanelProps {
@@ -69,7 +69,7 @@ export function EditableBriefPanel({
   });
 
   const handleCopyBrief = async () => {
-    const formatted = formatBriefForCopy(analysis.projectTitle, brief, checklist);
+    const formatted = formatCompleteBriefForCopy(analysis, brief, checklist, analysisSource);
     const result = await copyTextToClipboard(formatted);
     setCopyFeedback({
       ok: result.success,

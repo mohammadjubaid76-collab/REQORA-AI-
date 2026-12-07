@@ -71,3 +71,39 @@ export function downloadMarkdownFile(filename: string, content: string): CopyOut
     };
   }
 }
+
+export function triggerBrowserPrint(
+  mode: 'print' | 'pdf',
+  printFn?: () => void
+): CopyOutcome {
+  const invokePrint =
+    printFn ??
+    (typeof window !== 'undefined' && typeof window.print === 'function'
+      ? () => window.print()
+      : null);
+
+  if (!invokePrint) {
+    return {
+      success: false,
+      message:
+        'Browser print dialog is unavailable in this environment. Use Copy brief or Export (.md) instead.',
+    };
+  }
+
+  try {
+    invokePrint();
+    return {
+      success: true,
+      message:
+        mode === 'pdf'
+          ? 'Print dialog opened — choose "Save as PDF" as the destination to download your brief as a PDF.'
+          : 'Print dialog opened with the formatted project brief.',
+    };
+  } catch {
+    return {
+      success: false,
+      message:
+        'Could not open the print dialog in this browser context. Use Copy brief or Export (.md) instead.',
+    };
+  }
+}
